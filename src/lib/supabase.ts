@@ -1,5 +1,12 @@
 // Stage 3: persistence helpers. Every DB / Storage call the worker makes lives
 // here, as plain functions, so the agent loop never touches the Supabase client.
+// Stage 4: read helpers for the dashboard API routes.
+//
+// SERVER-ONLY: this module holds the service role key. Client components may
+// only `import type` from it (types are erased at compile time). We don't use
+// the `server-only` package here because the plain-Node CLI (agent-test.ts)
+// also imports this file, and that package throws outside a React Server
+// Components build.
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 
 const SCREENSHOT_BUCKET = "step-artifacts";
@@ -24,6 +31,27 @@ export interface TestStepInsert {
   screenshot_url: string | null;
   errors: StepError[];
 }
+
+// Row shapes as read back from Postgres (see supabase/schema.sql).
+export interface TestRun {
+  id: string;
+  target_url: string;
+  goal: string;
+  status: RunStatus;
+  summary: string | null;
+  created_at: string;
+}
+
+export interface TestRunListItem extends TestRun {
+  step_count: number;
+}
+
+export interface TestStep extends TestStepInsert {
+  id: string;
+  created_at: string;
+}
+
+const RUN_COLUMNS = "id, target_url, goal, status, summary, created_at";
 
 let client: SupabaseClient | null = null;
 
@@ -91,4 +119,40 @@ export async function insertTestStep(step: TestStepInsert): Promise<void> {
 export async function finishTestRun(runId: string, status: RunStatus, summary: string): Promise<void> {
   const { error } = await getSupabase().from("test_runs").update({ status, summary }).eq("id", runId);
   if (error) throw new Error(`Failed to finish test run ${runId}: ${error.message}`);
+}
+
+/** Most recent runs first, each with its number of recorded steps. */
+export async function listTestRuns(limit = 50): Promise<TestRunListItem[]> {
+  // `test_steps(count)` asks PostgREST to count the related rows inside the
+  // same query (via the run_id foreign key), so the list needs one round trip
+  // instead of one extra count query per run (the classic N+1 problem).
+  const { data, error } = await getSupabase()
+    .from("test_runs")
+    .select(`${RUN_COLUMNS}, test_steps(count)`)
+    .order("created_at", { ascending: false })
+    .limit(limit);
+  if (error) throw new Error(`Failed to list test runs: ${error.message}`);
+
+  return data.map(({ test_steps, ...run }) => ({
+    ...(run as TestRun),
+    step_count: (test_steps as unknown as { count: number }[])[0]?.count ?? 0,
+  }));
+}
+
+/** One run plus its steps in execution order, or null if the id is unknown. */
+export async function getTestRunWithSteps(
+  runId: string,
+): Promise<{ run: TestRun; steps: TestStep[] } | null> {
+  const supabase = getSupabase();
+  // Two independent queries in parallel: one round trip of latency, and each
+  // stays a simple, readable query.
+  const [runResult, stepsResult] = await Promise.all([
+    supabase.from("test_runs").select(RUN_COLUMNS).eq("id", runId).maybeSingle(),
+    supabase.from("test_steps").select("*").eq("run_id", runId).order("step_number", { ascending: true }),
+  ]);
+  if (runResult.error) throw new Error(`Failed to load test run ${runId}: ${runResult.error.message}`);
+  if (stepsResult.error) throw new Error(`Failed to load steps of run ${runId}: ${stepsResult.error.message}`);
+  if (!runResult.data) return null;
+
+  return { run: runResult.data as TestRun, steps: stepsResult.data as TestStep[] };
 }

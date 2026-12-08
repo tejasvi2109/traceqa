@@ -6,8 +6,8 @@
 // variables from .env are in process.env before anything reads them.
 import "dotenv/config";
 import { chromium } from "playwright";
-import { collectBrowserErrors, runAgentLoop, summarizeRun } from "./agent-loop";
-import { createTestRun, finishTestRun } from "./supabase";
+import { collectBrowserErrors, runAgentLoop, summarizeRun } from "./src/lib/agent-loop";
+import { createTestRun, finishTestRun } from "./src/lib/supabase";
 
 const TARGET_URL = process.argv[2] ?? "https://www.saucedemo.com";
 const GOAL =

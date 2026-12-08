@@ -1,2 +1,7 @@
 node_modules/
 .env*
+
+# Next.js build output and generated types
+.next/
+next-env.d.ts
+*.tsbuildinfo
