@@ -9,17 +9,18 @@ import { Kbd } from "@/components/ui/kbd";
 import { Textarea } from "@/components/ui/textarea";
 import { cn } from "@/lib/utils";
 
+// Short real-world flows (~5 browser steps each), so a preset finishes well
+// inside the agent's 6-LLM-call / 15-step budgets.
 const PRESETS = [
   {
-    label: "SauceDemo Checkout",
-    url: "https://www.saucedemo.com",
-    // ~12 agent steps end to end, inside the agent's 15-step budget.
-    goal: "Log in using standard_user and secret_sauce, add the Sauce Labs Backpack to the cart, check out with first name Jane, last name Doe and postal code 12345, finish the order, and verify the order confirmation message appears",
+    label: "Playwright Docs",
+    url: "https://playwright.dev",
+    goal: 'Click "Get started", navigate to "Writing tests" in the left sidebar, and verify the page heading says Writing tests',
   },
   {
-    label: "Locked-Out User",
-    url: "https://www.saucedemo.com",
-    goal: "Try to log in as locked_out_user with password secret_sauce and verify that an error message explains the user is locked out",
+    label: "npm Registry",
+    url: "https://www.npmjs.com",
+    goal: 'Search for "zod", open the zod package page, and verify the install command npm i zod is visible',
   },
 ];
 
@@ -34,7 +35,7 @@ const FIELD_CONTROL =
 
 export function NewRunForm() {
   const router = useRouter();
-  const [targetUrl, setTargetUrl] = useState("https://www.saucedemo.com");
+  const [targetUrl, setTargetUrl] = useState("");
   const [goal, setGoal] = useState("");
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
