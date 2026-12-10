@@ -18,9 +18,9 @@ const PRESETS = [
     goal: 'Click "Get started", navigate to "Writing tests" in the left sidebar, and verify the page heading says Writing tests',
   },
   {
-    label: "npm Registry",
-    url: "https://www.npmjs.com",
-    goal: 'Search for "zod", open the zod package page, and verify the install command npm i zod is visible',
+    label: "MDN Web Docs",
+    url: "https://developer.mozilla.org",
+    goal: 'Search for "Array.prototype.map", open the MDN reference article, and verify the Syntax section is visible',
   },
 ];
 
@@ -118,7 +118,7 @@ export function NewRunForm() {
               value={goal}
               onChange={(e) => setGoal(e.target.value)}
               onKeyDown={handleGoalKeyDown}
-              placeholder="e.g. Log in as standard_user and verify the cart badge shows 1"
+              placeholder="e.g. Open the pricing page and verify the Free plan is listed"
               className={cn(FIELD_CONTROL, "max-h-40 min-h-[34px] resize-none py-[7px] leading-5")}
             />
           </div>

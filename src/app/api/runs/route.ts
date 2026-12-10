@@ -56,8 +56,8 @@ export async function POST(request: Request) {
 
   // Fail fast with a clear message instead of creating a run that crashes
   // on its first LLM call.
-  if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-    return NextResponse.json({ error: "Server is missing GOOGLE_GENERATIVE_AI_API_KEY." }, { status: 500 });
+  if (!process.env.GROQ_API_KEY) {
+    return NextResponse.json({ error: "Server is missing GROQ_API_KEY." }, { status: 500 });
   }
 
   // Reserve the browser slot BEFORE inserting the row, so a rejected request

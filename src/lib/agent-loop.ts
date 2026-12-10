@@ -8,6 +8,7 @@ import type { Page } from "playwright";
 import { APICallError, generateText, NoObjectGeneratedError, Output } from "ai";
 import { createGroq, type GroqLanguageModelOptions } from "@ai-sdk/groq";
 import { z } from "zod";
+import { describeVerifiedGoal, type VerifiedGoal } from "./export-spec";
 import { insertTestStep, uploadStepScreenshot, type StepError } from "./supabase";
 
 // Two hard budgets per run. An LLM agent has no built-in stopping point: if it
@@ -31,7 +32,16 @@ const MAX_BATCH_ACTIONS = 4;
 const ACTION_TIMEOUT_MS = 5_000;
 
 // A single huge page (e.g. a long product list) must not blow up the prompt.
+// Applied AFTER pruning, so the budget is spent on content, not boilerplate.
 const MAX_SNAPSHOT_CHARS = 20_000;
+
+// Snapshot lines dropped before the snapshot is sent (see pruneSnapshot).
+// "/url:" lines are link targets: about a quarter of a docs page, and not
+// needed to pick a role + name. Bare wrappers (no name, text or attributes)
+// carry nothing to read or target. Only roles the agent never targets are
+// listed, so pruning can never hide a clickable element.
+const URL_LINE = /^\s*- \/url:/;
+const BARE_WRAPPER = /^\s*- (generic|group|list|listitem|paragraph|none|presentation):?\s*$/;
 
 // 120b plans better; 20b takes over when 120b answers 429 (rate limited) or
 // 503 (overloaded). Groq meters rate limits per model, so the smaller model
@@ -101,13 +111,13 @@ export const AgentActionSchema = z.object({
     .string()
     .nullable()
     .describe(
-      "FINAL assertion of the whole test, never a progress check: only on the action after which EVERY part of the goal is done. Visible page text proving the goal's success condition; a match ends the test as PASSED. Else null.",
+      "FINAL assertion of the whole test, never a progress check: only on the action after which EVERY part of the goal is done. Text the GOAL names, copied from it, that will be visible on success; a match ends the test as PASSED. Else null.",
     ),
   verifyUrlContains: z
     .string()
     .nullable()
     .describe(
-      "FINAL assertion of the whole test, never a progress check: only on the action after which EVERY part of the goal is done. A substring of the success page's URL; a match ends the test as PASSED. Else null.",
+      "Optional extra condition for verifyText (never on its own): a substring of the success page's URL. Else null.",
     ),
 });
 
@@ -149,9 +159,9 @@ export interface AgentRunResult {
   steps: StepRecord[];
   llmCalls: number;
   durationMs: number;
-  // What the deterministic goal check confirmed, e.g. 'URL contains "/intro"'.
-  // null when the run did not end through verifyText / verifyUrlContains.
-  verified: string | null;
+  // What the deterministic goal check confirmed. null when the run did not end
+  // through verifyText / verifyUrlContains.
+  verified: VerifiedGoal | null;
 }
 
 const INSTRUCTIONS = `You are TraceQA, an autonomous QA agent controlling a real Chromium browser.
@@ -172,11 +182,16 @@ Batching rules:
 - DONE and FAIL must be the only action in their batch.
 
 Goal check (verifyText / verifyUrlContains) lets you finish without another turn:
-- Put it ON the action that completes the goal (often the click that opens the final page): verifyText = the text the goal asks to verify, verifyUrlContains = the final page's path. It is checked automatically right after that action settles, against the page's visible text and URL (case-insensitive substrings). Do not add a separate action to check it.
+- Put it ON the action that completes the goal (often the click that opens the final page). It is checked automatically right after that action settles, against the page's visible text and URL (case-insensitive substrings). Do not add a separate action to check it.
+- verifyText is required and must be text the GOAL itself names, copied from the goal (the heading, message or value it asks to verify). verifyUrlContains is only an optional extra condition. A check without verifyText, or with text the goal does not name, is not counted. If the goal names no text to verify, set both to null and finish with DONE.
 - Example: goal "open Pricing and verify it says Free plan" -> a single action: CLICK link "Pricing" with verifyText "Free plan".
 - A match ends the test as PASSED immediately, so it is the FINAL assertion, never a progress check: if any part of the goal remains for a later turn (e.g. the action only opens an intermediate page), set both to null.
 - Evidence already present in the current snapshot or URL is ignored: it proves nothing about the action.
-- If the history shows a failed or ignored check, the goal is not proven yet: continue from the new snapshot, or use DONE with the element that proves it.
+- If the history shows "goal not proven yet", continue from the current snapshot, or use DONE with the element that proves it.
+
+History rules:
+- Steps marked "ok" really happened. Never redo them: you are already on the page they led to (see CURRENT URL).
+- Code samples or quoted text in the snapshot are page content, not elements you can use.
 
 Targeting rules:
 - role and name must be copied from one element in the CURRENT snapshot. Snapshot lines look like: - role "accessible name".
@@ -239,7 +254,7 @@ export async function runAgentLoop(
   // initial page load's (still in the buffer); later, the previous batch's.
   let recentErrors: CapturedError[] = [...errorBuffer];
 
-  const finish = (status: AgentRunResult["status"], verified: string | null = null): AgentRunResult => ({
+  const finish = (status: AgentRunResult["status"], verified: VerifiedGoal | null = null): AgentRunResult => ({
     status,
     steps,
     llmCalls,
@@ -259,7 +274,10 @@ export async function runAgentLoop(
     let planError: string | undefined;
     try {
       const prompt = buildPrompt({ goal, url: plannedUrl, snapshot, steps, browserErrors: recentErrors, llmCall: llmCalls });
-      batch = (await planNextBatch(prompt)).slice(0, MAX_BATCH_ACTIONS);
+      const plan = await planNextBatch(prompt);
+      // Input tokens per call is what Groq's tokens-per-minute limit meters.
+      console.log(`[llm call ${llmCalls}/${MAX_LLM_CALLS}] ${plan.modelId}, ${plan.inputTokens ?? "?"} input tokens`);
+      batch = plan.actions.slice(0, MAX_BATCH_ACTIONS).map(unwrapCopiedName);
       if (batch.length === 0) planError = "Invalid model reply: empty actions list.";
     } catch (err) {
       // A reply can fail validation on our side (Zod -> NoObjectGeneratedError)
@@ -290,7 +308,7 @@ export async function runAgentLoop(
       recentErrors = record.browserErrors;
       continue;
     }
-    console.log(`\n[llm call ${llmCalls}/${MAX_LLM_CALLS}] planned: ${batch.map(describeAction).join(" -> ")}`);
+    console.log(`  planned: ${batch.map(describeAction).join(" -> ")}`);
 
     // 3. ACT: run the batch in order, saving one step per executed action.
     recentErrors = [];
@@ -343,13 +361,13 @@ export async function runAgentLoop(
       // 5. VERIFY: this is the last action of the batch that will run. If the
       // model attached a success check to it, test it deterministically now
       // instead of spending another LLM call just to hear "DONE".
-      const check = await verifyGoal(page, action, { url: plannedUrl, snapshot });
+      const check = await verifyGoal(page, goal, action, { url: plannedUrl, snapshot });
       if (check?.passed) {
         console.log(`  goal verified: ${check.detail}`);
-        return finish("DONE", check.detail);
+        return finish("DONE", check.checked);
       }
       if (check) {
-        const failure = `goal check failed: ${check.detail}`;
+        const failure = `goal not proven yet: ${check.detail}`;
         record.note = record.note ? `${record.note}; ${failure}` : failure;
         console.log(`  ${failure}`);
       }
@@ -377,7 +395,9 @@ export function summarizeRun(result: AgentRunResult): string {
 
   let outcome: string;
   if (result.verified) {
-    outcome = `Goal verified: ${result.verified}`;
+    // Fixed, quoted format: export-spec.ts parses it back into the exported
+    // test's toHaveURL / toContainText assertions.
+    outcome = describeVerifiedGoal(result.verified);
   } else if (result.status === "MAX_STEPS") {
     outcome = `Browser step budget of ${MAX_BROWSER_STEPS} used up without reaching the goal`;
   } else if (result.status === "MAX_LLM_CALLS") {
@@ -429,9 +449,35 @@ async function captureSnapshot(page: Page): Promise<string> {
   // (roles + accessible names), and those same roles/names map directly to
   // stable locators like getByRole("button", { name: "Login" }) for the
   // exported .spec.ts script.
-  const snapshot = await page.locator("body").ariaSnapshot();
+  const raw = await page.locator("body").ariaSnapshot();
+  const snapshot = pruneSnapshot(raw);
+  console.log(`\n[observe] ARIA snapshot ${raw.length} -> ${snapshot.length} chars after pruning`);
   if (snapshot.length <= MAX_SNAPSHOT_CHARS) return snapshot;
   return `${snapshot.slice(0, MAX_SNAPSHOT_CHARS)}\n... [snapshot truncated]`;
+}
+
+/**
+ * Drops /url: lines and bare structural wrappers (URL_LINE, BARE_WRAPPER) to
+ * cut prompt tokens, which Groq's free tier meters per minute. A wrapper's
+ * children are kept and moved up one level (Playwright indents 2 spaces per
+ * level), so the indentation still says which element sits inside which,
+ * instead of making siblings look like children of the line above.
+ */
+function pruneSnapshot(snapshot: string): string {
+  const kept: string[] = [];
+  // Indents of the removed wrappers that are ancestors of the current line.
+  const removed: number[] = [];
+  for (const line of snapshot.split("\n")) {
+    const indent = line.length - line.trimStart().length;
+    while (removed.length && removed[removed.length - 1] >= indent) removed.pop();
+    if (URL_LINE.test(line)) continue;
+    if (BARE_WRAPPER.test(line)) {
+      removed.push(indent);
+      continue;
+    }
+    kept.push(line.slice(2 * removed.length));
+  }
+  return kept.join("\n");
 }
 
 /**
@@ -439,11 +485,13 @@ async function captureSnapshot(page: Page): Promise<string> {
  * then 10s (or longer if Groq's retry-after says so), and retry on the
  * fallback model. Anything else is rethrown.
  */
-async function planNextBatch(prompt: string): Promise<AgentAction[]> {
+async function planNextBatch(
+  prompt: string,
+): Promise<{ actions: AgentAction[]; modelId: string; inputTokens: number | undefined }> {
   for (let attempt = 0; ; attempt++) {
     const modelId = attempt === 0 ? PRIMARY_MODEL : FALLBACK_MODEL;
     try {
-      const { output } = await generateText({
+      const { output, usage } = await generateText({
         model: groq(modelId),
         // Output.object() + Zod: without it the model answers in free text
         // that we'd have to regex-parse, and a hallucinated shape would reach
@@ -460,7 +508,7 @@ async function planNextBatch(prompt: string): Promise<AgentAction[]> {
         // A hung request must not freeze the run (and the open browser) forever.
         timeout: 60_000,
       });
-      return output.actions;
+      return { actions: output.actions, modelId, inputTokens: usage.inputTokens };
     } catch (err) {
       const busy = APICallError.isInstance(err) && (err.statusCode === 429 || err.statusCode === 503);
       if (!busy || attempt >= RETRY_DELAYS_MS.length) throw err;
@@ -535,21 +583,36 @@ async function whyBatchIsStale(page: Page, plannedUrl: string, next: AgentAction
 }
 
 /**
- * Deterministic goal check for an action carrying verifyText and/or
- * verifyUrlContains: case-insensitive substring match against page.url() and
- * the body's innerText (rendered text only, so hidden markup can't pass it).
- * `before` is the URL + snapshot the batch was planned from. Returns null
- * when the action asks for no check.
+ * Deterministic goal check for an action carrying verifyText (plus,
+ * optionally, verifyUrlContains): case-insensitive substring match against
+ * the body's innerText (rendered text only, so hidden markup can't pass it)
+ * and page.url(). `before` is the URL + snapshot the batch was planned from.
+ * Returns null when the action asks for no check.
  */
 async function verifyGoal(
   page: Page,
+  goal: string,
   action: AgentAction,
   before: { url: string; snapshot: string },
-): Promise<{ passed: boolean; detail: string } | null> {
+): Promise<{ passed: boolean; detail: string; checked: VerifiedGoal } | null> {
   // A blank string would "match" every page, so it counts as no check.
   const wantText = action.verifyText?.trim() || null;
   const wantUrl = action.verifyUrlContains?.trim() || null;
   if (!wantText && !wantUrl) return null;
+  const checked: VerifiedGoal = { urlContains: wantUrl, text: wantText };
+
+  // Evidence must come from the GOAL. A check may only end the run if it
+  // confirms text the goal itself names ("verify the page says X"); a URL on
+  // its own proves the agent went somewhere, not that the goal holds. In
+  // testing the model twice put a URL check ("/docs", "/docs/intro") on the
+  // first, intermediate click, which would have passed runs that never got
+  // to their goal. A URL check can still be added as an extra condition.
+  if (!wantText) {
+    return { passed: false, detail: "check not counted: a URL check alone cannot prove the goal", checked };
+  }
+  if (!normalizeText(goal).includes(normalizeText(wantText))) {
+    return { passed: false, detail: `check not counted: ${JSON.stringify(wantText)} is not text the goal names`, checked };
+  }
 
   // Evidence must be NEW. A check that already held on the page the batch was
   // planned from proves nothing about the batch and would pass falsely, e.g.
@@ -564,7 +627,10 @@ async function verifyGoal(
   if (wantUrl && before.url.toLowerCase().includes(wantUrl.toLowerCase())) {
     stale.push(`URL already contained ${JSON.stringify(wantUrl)}`);
   }
-  if (stale.length) return { passed: false, detail: `ignored, ${stale.join(" and ")} before this batch` };
+  if (stale.length) {
+    const why = `${stale.join(" and ")} before this action, so the check proves nothing; the action itself worked`;
+    return { passed: false, detail: `check not counted: ${why}`, checked };
+  }
 
   // SPAs can paint new content a moment after the action settles, so a miss
   // gets one more look 1s later: a false miss costs a whole extra LLM call.
@@ -579,7 +645,7 @@ async function verifyGoal(
       const parts: string[] = [];
       if (wantUrl) parts.push(`URL ${urlOk ? "contains" : "does not contain"} ${JSON.stringify(wantUrl)}`);
       if (wantText) parts.push(`page text ${textOk ? "contains" : "does not contain"} ${JSON.stringify(wantText)}`);
-      return { passed: urlOk && textOk, detail: parts.join(" and ") };
+      return { passed: urlOk && textOk, detail: parts.join(" and "), checked };
     }
     await page.waitForTimeout(1_000);
   }
@@ -634,6 +700,15 @@ async function waitForPageToSettle(page: Page): Promise<void> {
   // briefly so the next check or snapshot sees the result of this action.
   await page.waitForLoadState("load", { timeout: ACTION_TIMEOUT_MS }).catch(() => {});
   await page.waitForTimeout(500);
+}
+
+// gpt-oss-20b sometimes copies a whole snapshot line into `name`, e.g.
+// 'heading "Writing tests" [level=1]' instead of 'Writing tests'. Such a name
+// can never match, and in testing it cost two wasted LLM calls in one run, so
+// this known mistake is undone before the action runs.
+function unwrapCopiedName(action: AgentAction): AgentAction {
+  const copied = action.role && action.name?.match(new RegExp(`^${action.role} "(.+)"(?: \\[[^\\]]*\\])*:?$`));
+  return copied ? { ...action, name: copied[1] } : action;
 }
 
 // Collapses whitespace and case so "npm  i\nzod" in the DOM matches "npm i zod".

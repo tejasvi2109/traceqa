@@ -1,8 +1,8 @@
-// Stage 3: autonomous agent smoke test (Gemini decides, Playwright acts),
+// Stage 3: autonomous agent smoke test (Groq decides, Playwright acts),
 // persisted to Supabase: a test_runs row, one test_steps row + PNG per step.
 // Run with: npx tsx agent-test.ts [url] [goal]
 
-// Must be the first import so GOOGLE_GENERATIVE_AI_API_KEY and the SUPABASE_*
+// Must be the first import so GROQ_API_KEY and the SUPABASE_*
 // variables from .env are in process.env before anything reads them.
 import "dotenv/config";
 import { chromium } from "playwright";
@@ -16,8 +16,8 @@ const GOAL =
 
 async function main(): Promise<void> {
   // Fail before launching Chromium rather than on the first LLM call.
-  if (!process.env.GOOGLE_GENERATIVE_AI_API_KEY) {
-    throw new Error("GOOGLE_GENERATIVE_AI_API_KEY is not set. Add it to .env.");
+  if (!process.env.GROQ_API_KEY) {
+    throw new Error("GROQ_API_KEY is not set. Add it to .env.");
   }
 
   // Create the run row before the browser starts, so even a failed page load
