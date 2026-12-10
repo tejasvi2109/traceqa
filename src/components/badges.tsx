@@ -1,38 +1,55 @@
-import { CircleCheck, CircleX, LoaderCircle } from "lucide-react";
 import { Badge } from "@/components/ui/badge";
 import { cn } from "@/lib/utils";
-import type { RunStatus } from "@/lib/supabase";
+import type { RunStatus, StepError } from "@/lib/supabase";
+
+// Every pill pairs a pale fill with a dark text of the same hue (all at least
+// ~4.5:1) plus a slightly deeper border, so even the stone pill stays visible
+// on a white panel. Uppercase mono keeps statuses scannable down a column.
+const PILL = "h-5 rounded-md border px-1.5 font-mono text-[10.5px] font-semibold tracking-wide";
 
 const STATUS_STYLES: Record<RunStatus, string> = {
-  RUNNING: "bg-sky-500/15 text-sky-300 ring-1 ring-sky-500/30",
-  PASSED: "bg-emerald-500/15 text-emerald-300 ring-1 ring-emerald-500/30",
-  FAILED: "bg-red-500/15 text-red-300 ring-1 ring-red-500/30",
+  PASSED: "border-[#BBF7D0] bg-[#DCFCE7] text-[#15803D]",
+  FAILED: "border-[#FECACA] bg-[#FEE2E2] text-[#B91C1C]",
+  RUNNING: "border-[#FDE68A] bg-[#FEF3C7] text-[#B45309]",
 };
 
 export function RunStatusBadge({ status, className }: { status: RunStatus; className?: string }) {
-  const Icon = status === "RUNNING" ? LoaderCircle : status === "PASSED" ? CircleCheck : CircleX;
   return (
-    <Badge className={cn("gap-1 font-mono tracking-wide", STATUS_STYLES[status], className)}>
-      <Icon className={cn(status === "RUNNING" && "animate-spin")} />
+    <Badge className={cn(PILL, "gap-1.5", STATUS_STYLES[status], className)}>
+      <span aria-hidden className={cn("size-1.5 rounded-full bg-current", status === "RUNNING" && "animate-pulse")} />
       {status}
     </Badge>
   );
 }
 
+const STONE = "border-[#E7E5E4] bg-[#F5F5F4] text-[#44403C]";
+
 const ACTION_STYLES: Record<string, string> = {
-  CLICK: "bg-violet-500/15 text-violet-300 ring-violet-500/30",
-  TYPE: "bg-sky-500/15 text-sky-300 ring-sky-500/30",
-  SCROLL: "bg-amber-500/15 text-amber-300 ring-amber-500/30",
-  WAIT: "bg-zinc-500/15 text-zinc-300 ring-zinc-500/30",
-  DONE: "bg-emerald-500/15 text-emerald-300 ring-emerald-500/30",
-  FAIL: "bg-red-500/15 text-red-300 ring-red-500/30",
-  INVALID_REPLY: "bg-orange-500/15 text-orange-300 ring-orange-500/30",
+  CLICK: "border-[#BFDBFE] bg-[#DBEAFE] text-[#1D4ED8]",
+  TYPE: "border-[#FDE68A] bg-[#FEF3C7] text-[#B45309]",
+  SCROLL: STONE,
+  WAIT: STONE,
+  DONE: "border-[#BBF7D0] bg-[#DCFCE7] text-[#15803D]",
+  FAIL: "border-[#FECACA] bg-[#FEE2E2] text-[#B91C1C]",
+  INVALID_REPLY: "border-[#FED7AA] bg-[#FFEDD5] text-[#C2410C]",
 };
 
 export function ActionBadge({ action, className }: { action: string; className?: string }) {
   return (
-    <Badge className={cn("font-mono ring-1", ACTION_STYLES[action] ?? ACTION_STYLES.WAIT, className)}>
+    // Fixed minimum width so the locators after it line up down the timeline.
+    <Badge className={cn(PILL, "min-w-14", ACTION_STYLES[action] ?? STONE, className)}>
       {action === "INVALID_REPLY" ? "INVALID" : action}
     </Badge>
   );
+}
+
+const ERROR_KIND_STYLES: Record<StepError["kind"], string> = {
+  console: "border-[#FDE68A] bg-[#FEF3C7] text-[#B45309]",
+  pageerror: "border-[#FECACA] bg-[#FEE2E2] text-[#B91C1C]",
+  network: "border-[#FED7AA] bg-[#FFEDD5] text-[#C2410C]",
+  action: "border-[#DDD6FE] bg-[#EDE9FE] text-[#6D28D9]",
+};
+
+export function ErrorKindBadge({ kind, className }: { kind: StepError["kind"]; className?: string }) {
+  return <Badge className={cn(PILL, "min-w-[5.5rem]", ERROR_KIND_STYLES[kind], className)}>{kind}</Badge>;
 }
